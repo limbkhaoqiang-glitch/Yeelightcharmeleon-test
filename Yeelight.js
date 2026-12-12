@@ -57,6 +57,11 @@ export function Render() {
 	if(!Yeelight.getIsInitialized()) {
 		if(!Yeelight.isInitializing) {
 			deviceInitialization();
+		} else if(Yeelight.getSupportsPerLED() && Date.now() - Yeelight.initializationStartedAt > 3000) {
+			Yeelight.isInitializing = false;
+			Yeelight.setSupportsPerLED(false);
+			Yeelight.setIsInitialized(true);
+			device.log("Timed out waiting for Yeelight direct mode; using single-color updates.");
 		}
 		return;
 	}
@@ -75,6 +80,7 @@ export function Shutdown(SystemSuspending) {
 
 function deviceInitialization() {
 	Yeelight.isInitializing = true;
+	Yeelight.initializationStartedAt = Date.now();
 	Yeelight.setDevicePower(true);
 	Yeelight.setDeviceBrightness(100);
 
