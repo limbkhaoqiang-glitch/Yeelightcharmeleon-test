@@ -50,18 +50,24 @@ export function Initialize() {
 }
 
 export function Render() {
-	if(Yeelight.getIsTokenActive()) {
-		if(!Yeelight.getIsInitialized()) {
-			deviceInitialization();
-			udpServer.setIDToCheckFor(1);
-
-			return;
-		}
-
-		sendColors();
-
-		checkTimeSinceLastPacket();
+	if(!Yeelight.getIsTokenActive()) {
+		return;
 	}
+
+	if(!Yeelight.getIsInitialized()) {
+		if(!Yeelight.isInitializing) {
+			deviceInitialization();
+		} else if(Yeelight.getSupportsPerLED() && Date.now() - Yeelight.initializationStartedAt > 3000) {
+			Yeelight.isInitializing = false;
+			Yeelight.setSupportsPerLED(false);
+			Yeelight.setIsInitialized(true);
+			device.log("Timed out waiting for Yeelight direct mode; using single-color updates.");
+		}
+		return;
+	}
+
+	sendColors();
+	checkTimeSinceLastPacket();
 }
 
 export function Shutdown(SystemSuspending) {
@@ -73,8 +79,29 @@ export function Shutdown(SystemSuspending) {
 }
 
 function deviceInitialization() {
+	Yeelight.isInitializing = true;
+	Yeelight.initializationStartedAt = Date.now();
 	Yeelight.setDevicePower(true);
 	Yeelight.setDeviceBrightness(100);
+
+	if(Yeelight.getSupportsPerLED()) {
+		Yeelight.setDirectMode(
+			() => {
+				Yeelight.isInitializing = false;
+				Yeelight.setIsInitialized(true);
+				device.log("Yeelight direct mode enabled for per-LED updates.");
+			},
+			() => {
+				Yeelight.isInitializing = false;
+				Yeelight.setSupportsPerLED(false);
+				Yeelight.setIsInitialized(true);
+				device.log("Yeelight direct mode was rejected; using single-color updates.");
+			}
+		);
+		return;
+	}
+
+	Yeelight.isInitializing = false;
 	Yeelight.setIsInitialized(true);
 }
 
@@ -82,6 +109,33 @@ let lastData = 0;
 let lightOff = false;
 
 function sendColors(overrideColor) {
+	if(Yeelight.getSupportsPerLED() && Yeelight.getIsInDirectMode()) {
+		const RGBData = grabIndividualColors(overrideColor);
+
+		if(lastData === RGBData) {
+			return;
+		}
+
+		const isBlack = /^(?:AAAA)+$/.test(RGBData);
+		if(isBlack) {
+			if(!lightOff) {
+				Yeelight.setDevicePower(false);
+				lightOff = true;
+				device.log("Signal is Black: Cutting Hardware Power.");
+			}
+		} else {
+			if(lightOff) {
+				Yeelight.setDevicePower(true);
+				lightOff = false;
+				device.pause(60);
+			}
+			Yeelight.setRGBPerLED(RGBData);
+		}
+
+		lastData = RGBData;
+		return;
+	}
+
 	const RGBData = grabColors(overrideColor);
 
 	// Extract R, G, B for a threshold check (Optional but recommended)
@@ -271,12 +325,14 @@ class deviceLibrary {
 	constructor() {
 		this.modelDict = {
 			" lamp15" : "Monitor Lightbar Pro",
-			" strip8" : "LED Light Strip Pro" 
+			" strip8" : "LED Light Strip Pro",
+			" CubeLite" : "Yeelight Cube Lite"
 		};
 
 		this.reverseModelDict = {
 			"Monitor Lightbar Pro": " lamp15",
-			"LED Light Strip Pro" : " strip8" 
+			"LED Light Strip Pro" : " strip8",
+			"Yeelight Cube Lite" : " CubeLite"
 		};
 
 		this.modelLibrary = {
@@ -304,6 +360,18 @@ class deviceLibrary {
 				DeviceMaxLedLimit: 8,
 				imageURL : "https://assets.signalrgb.com/devices/brands/yeelight/obsid-rgbic-light-strip.png" 
 			},			
+			"Yeelight Cube Lite" : {
+				usesComponents: false,
+				supportsStandardRGB: false,
+				supportsBackgroundRGB: false,
+				supportsPerLED: true,
+				supportsSegments: true,
+				vLedPositions: Array.from({ length: 100 }, (_, index) => [index % 20, Math.floor(index / 20)]),
+				vLedNames: Array.from({ length: 100 }, (_, index) => `LED ${index + 1}`),
+				size: [20, 5],
+				DeviceMaxLedLimit: 100,
+				imageURL: "https://assets.signalrgb.com/devices/brands/yeelight/obsid-rgbic-light-strip.png"
+			},
 			"Yeelight Device" : {
 				usesComponents: false,
 				supportsStandardRGB : true,
@@ -371,6 +439,7 @@ class YeelightProtocol {
 		this.packetIDX = 1;
 		this.isInDirectMode = false;
 		this.isInitialized = false;
+		this.isInitializing = false;
 	}
 
 	getPacketIDX() { return this.packetIDX; }
@@ -447,10 +516,33 @@ class YeelightProtocol {
 		"params":[${colors},"sudden",0],"token":"${this.getToken()}"}\r\n`);
 	}
 	/** Set the device to direct mode where it can accept more than 1 led worth of data.*/
-	setDirectMode() {
-		this.sendPacket(`{"id":${this.getPacketIDX()},
-		"method":"activate_fx_mode",
-		"params":[{"mode":"direct"}],"token":"${this.getToken()}"}\r\n`);
+	setDirectMode(onSuccess, onFailure) {
+		const packetId = this.getPacketIDX();
+
+		udpServer.setIDToCheckFor(packetId);
+		udpServer.setCallbackFunction((msg) => {
+			let response;
+			try {
+				response = JSON.parse(msg.data);
+			} catch(e) {
+				return;
+			}
+
+			if(response.id !== packetId) {
+				return;
+			}
+
+			udpServer.setIDToCheckFor(-1);
+			if(response.result && response.result[0] === "ok") {
+				this.setIsInDirectMode(true);
+				onSuccess();
+			} else {
+				this.setIsInDirectMode(false);
+				onFailure();
+			}
+		});
+
+		this.sendPacket(`{"id":${packetId},"method":"activate_fx_mode","params":[{"mode":"direct"}],"token":"${this.getToken()}"}\r\n`);
 	}
 	/** Set the device colors while in direct mode and individually addressing leds.*/
 	setRGBPerLED(RGBData) {
@@ -790,13 +882,14 @@ class UdpSocketServer{
 			return;
 		}
 
-		if(this.IDToCheckFor === 0) {
+		if(!Yeelight.getIsTokenActive()) {
 			Yeelight.parseUDPToken(msg);
-
 			return;
 		}
 
-		this.responseCallbackFunction(msg);
+		if(this.IDToCheckFor > 0) {
+			this.responseCallbackFunction(msg);
+		}
 	};
 	onError(code, message){
 		this.log(`Error: ${code} - ${message}`);
